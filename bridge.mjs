@@ -16,6 +16,7 @@ import { pickFinalReply } from './lib/reply-protocol.mjs';
 import { createConversationCore, hkNow, failureMessage } from './lib/conversation-core.mjs';
 import { shouldIdleCompact } from './lib/idle-compact.mjs';
 import { formatReplyQuote } from './lib/reply-quote.mjs';
+import { isAudioAttachment, transcribeAudio, formatVoicePart } from './lib/asr.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CFG_DIR = path.join(os.homedir(), '.config/discord-bridge');
@@ -155,6 +156,43 @@ function runOpencode(text, sessionId) {
       resolve({ reply, texts, sessionId: gotSession, code, timedOut, error: errorMsg || (timedOut ? 'timeout' : null), stderr: errBuf.trim().slice(-500) });
     });
   });
+}
+
+// ── 語音訊息（2026-12-28）：Discord 語音訊息／音訊附件 → 本機 qwen3-asr 轉錄 → 當文字輸入。
+// 端點是 radiance 引擎 :8008（不是 llama-swap :8003——腿內模型 qwen3-asr 沒有 llama-swap entry）。
+// 未設 asrUrl 就等同舊行為：音訊附件略過；失敗照樣落一個 part，模型才會告訴用戶聽不到。
+const ASR_MAX_BYTES = 25 * 1024 * 1024;
+const AUDIO_EXT = new Set(['.ogg', '.opus', '.mp3', '.m4a', '.wav', '.flac', '.webm']);
+
+async function downloadAudioParts(msg) {
+  const out = [];
+  if (!cfg.asrUrl) return out;
+  for (const att of msg.attachments.values()) {
+    if (!isAudioAttachment(att)) continue;
+    const size = att.size || 0;
+    const meta = { duration: att.duration ?? null, filename: att.name || '' };
+    if (size > ASR_MAX_BYTES) {
+      out.push(formatVoicePart({ ...meta, error: `檔案太大（${(size / 1048576).toFixed(1)} MB）` }));
+      continue;
+    }
+    try {
+      const res = await fetch(att.url);
+      if (!res.ok) { out.push(formatVoicePart({ ...meta, error: `下載失敗 HTTP ${res.status}` })); continue; }
+      const buf = Buffer.from(await res.arrayBuffer());
+      let ext = path.extname(att.name || '').toLowerCase();
+      if (!AUDIO_EXT.has(ext)) ext = /audio\/(ogg|opus)/.test(String(att.contentType || '').toLowerCase()) ? '.ogg' : '.bin';
+      const dst = path.join(cfg.inboxDir, `discord-voice-${att.id}${ext}`);
+      fs.mkdirSync(cfg.inboxDir, { recursive: true });
+      fs.writeFileSync(dst, buf);
+      const tr = await transcribeAudio(dst, { url: cfg.asrUrl, model: cfg.asrModel || 'qwen3-asr', timeoutMs: cfg.asrTimeoutMs ?? 90000 });
+      log('語音轉錄:', att.id, meta.duration ? `${Math.round(meta.duration)}s` : '', tr.ok ? JSON.stringify(tr.text.slice(0, 60)) : ('失敗 ' + tr.error));
+      out.push(formatVoicePart({ ...meta, text: tr.ok ? tr.text : '', error: tr.ok ? null : tr.error }));
+    } catch (e) {
+      log('語音處理失敗:', att.id, e && e.message);
+      out.push(formatVoicePart({ ...meta, error: (e && e.message) || String(e) }));
+    }
+  }
+  return out;
 }
 
 async function sheetIfAnimated(relOrAbs) {
@@ -438,11 +476,13 @@ async function handleMessage(chId) {
         const full = quote && text ? quote + '\n' + text : (quote || text);
         if (full) parts.push(full);
       }
+      let voiceN = 0;
+      for (const m of msgs) { const v = await downloadAudioParts(m); voiceN += v.length; parts.push(...v); }
       const imgs = [];
       for (const m of msgs) imgs.push(...await downloadAttachments(m));
       if (!parts.length && !imgs.length) continue;
 
-      log('收到 ->', JSON.stringify(parts.join(' | ').slice(0, 100)), msgs.length > 1 ? `（合併 ${msgs.length} 條）` : '', imgs.length ? `＋圖 ${imgs.length}` : '', merge ? '（同一 turn 追加）' : '');
+      log('收到 ->', JSON.stringify(parts.join(' | ').slice(0, 100)), msgs.length > 1 ? `（合併 ${msgs.length} 條）` : '', voiceN ? `＋語音 ${voiceN}` : '', imgs.length ? `＋圖 ${imgs.length}` : '', merge ? '（同一 turn 追加）' : '');
 
       if (cfg.typing !== false && !t) {
         try { await msg.channel.sendTyping(); } catch {}
@@ -543,10 +583,21 @@ client.on('messageCreate', async (msg) => {
   }
 });
 
-if (process.env.DISCORD_BRIDGE_SELFTEST) {
+if (process.env.DISCORD_BRIDGE_SELFTEST || process.env.DISCORD_BRIDGE_SELFTEST_AUDIO) {
   // 開發自測：唔連 Discord，餵一條假訊息入 handleMessage（測 opencode＋sticker pipeline；唔會真發 Discord）。
+  // DISCORD_BRIDGE_SELFTEST_AUDIO=/path/to.ogg 可餵一條假語音附件（data: URL），測 ASR 轉錄全鏈。
   (async () => {
-    const text = process.env.DISCORD_BRIDGE_SELFTEST;
+    const text = process.env.DISCORD_BRIDGE_SELFTEST || '';
+    const attachments = new Map();
+    const audioPath = process.env.DISCORD_BRIDGE_SELFTEST_AUDIO;
+    if (audioPath) {
+      const buf = fs.readFileSync(audioPath);
+      attachments.set('selftest-audio', {
+        id: 'selftest-audio', name: path.basename(audioPath), contentType: 'audio/ogg', size: buf.length,
+        duration: Number(process.env.DISCORD_BRIDGE_SELFTEST_AUDIO_SECS) || null,
+        url: 'data:audio/ogg;base64,' + buf.toString('base64'),
+      });
+    }
     const fakeChannel = {
       type: ChannelType.DM,
       sendTyping: async () => {},
@@ -558,7 +609,7 @@ if (process.env.DISCORD_BRIDGE_SELFTEST) {
       channelId: 'selftest-discord',
       channel: fakeChannel,
       guild: null,
-      attachments: new Map(),
+      attachments,
       mentions: { users: new Map() },
       reply: async (x) => { log('SELFTEST REPLY:', JSON.stringify(x).slice(0, 300)); return {}; },
     };

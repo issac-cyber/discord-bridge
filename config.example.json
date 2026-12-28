@@ -20,5 +20,8 @@
   "stickerMinGap": 2,
   "messageDebounceMs": 2500,
   "idleCompactMs": 900000,
-  "idleCompactMinTokens": 80000
+  "idleCompactMinTokens": 80000,
+  "asrUrl": "",
+  "asrModel": "qwen3-asr",
+  "asrTimeoutMs": 90000
 }

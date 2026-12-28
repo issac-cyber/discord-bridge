@@ -22,6 +22,11 @@ Discord user ──▶ bot (discord.js) ──▶ opencode run --agent X --model
 - **Liveness.** A mood value that decays over time, time-of-day presence
   activities, and an optional follow-up nudge when a conversation goes quiet —
   tuned so the bot feels present without being noisy.
+- **Voice messages.** Discord voice notes (and ordinary audio attachments) are
+  downloaded and transcribed through an OpenAI-compatible
+  `/audio/transcriptions` endpoint (e.g. a local whisper or qwen3-asr server);
+  the transcript is handed to the agent as text, clearly marked as a machine
+  transcript. Set `asrUrl` to enable; leave it empty to ignore audio.
 - **Idle compaction.** When a channel session has been idle and its context is
   large, the bridge asks the agent to compact before the next message.
 - **Reply protocol.** Supports multi-part replies, quoted replies, inline
@@ -54,6 +59,9 @@ Discord user ──▶ bot (discord.js) ──▶ opencode run --agent X --model
   pending (e.g. the bot's name). Empty by default.
 - `stickerDir`: optional local directory of sticker images; leave empty to
   disable stickers.
+- `asrUrl` / `asrModel` / `asrTimeoutMs`: transcription endpoint (multipart
+  `model` + `file`, OpenAI `/v1/audio/transcriptions` shape), model name, and
+  timeout. `asrUrl` empty (the default) disables voice messages.
 - `moodDecayMs` / `followupCooldownMs` / `idleCompactMs`: the liveness dials —
   raise them if the bot feels too chatty.
 
