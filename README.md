@@ -32,6 +32,10 @@ Discord user ──▶ bot (discord.js) ──▶ opencode run --agent X --model
 - **Reply protocol.** Supports multi-part replies, quoted replies, inline
   reactions, and an optional sticker quota (local image directory, min gap
   between stickers).
+- **Language guard.** If an agent reply comes out in English (typical in a
+  long, English-heavy session), the bridge asks the agent to rewrite it in
+  Traditional Chinese and, if that still fails, translates the reply in a fresh
+  stateless chat call (`translateUrl`).
 - **Honest failures.** When the agent run dies, the bridge reports the real
   reason (e.g. auto-rejected permission paths) instead of a generic error.
 
@@ -62,6 +66,9 @@ Discord user ──▶ bot (discord.js) ──▶ opencode run --agent X --model
 - `asrUrl` / `asrModel` / `asrTimeoutMs`: transcription endpoint (multipart
   `model` + `file`, OpenAI `/v1/audio/transcriptions` shape), model name, and
   timeout. `asrUrl` empty (the default) disables voice messages.
+- `translateUrl` / `translateModel` / `translateTimeoutMs`: optional
+  OpenAI-compatible `/chat/completions` endpoint used by the language-guard
+  translation fallback; `translateUrl` empty (the default) disables it.
 - `moodDecayMs` / `followupCooldownMs` / `idleCompactMs`: the liveness dials —
   raise them if the bot feels too chatty.
 

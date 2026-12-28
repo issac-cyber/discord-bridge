@@ -17,6 +17,7 @@ import { createConversationCore, hkNow, failureMessage } from './lib/conversatio
 import { shouldIdleCompact } from './lib/idle-compact.mjs';
 import { formatReplyQuote } from './lib/reply-quote.mjs';
 import { isAudioAttachment, transcribeAudio, formatVoicePart } from './lib/asr.mjs';
+import { translateToChinese } from './lib/translate.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CFG_DIR = path.join(os.homedir(), '.config/discord-bridge');
@@ -51,8 +52,16 @@ const core = createConversationCore({
   toTraditional,
   stageSticker,
   stagePhoto,
+  translate: translateReply,
   log,
 });
+
+// 語言守門退路（2026-12-28）：英文回覆 → 無聊天歷史的一次性翻譯成繁體中文（引擎 /chat/completions）。
+// 同 session 重寫在英文重的長 session 幾乎無效；獨立 call 穩定回中文。
+function translateReply(text) {
+  if (!cfg.translateUrl) return Promise.resolve({ ok: false, error: '未設定 translateUrl' });
+  return translateToChinese(text, { url: cfg.translateUrl, model: cfg.translateModel || 'qwen4-35b-a3b', timeoutMs: cfg.translateTimeoutMs ?? 90000 });
+}
 
 // ── 文字清理（同 signal-bridge）：markdown 殘留、opencc 轉繁（其餘協議解析在 lib/reply-protocol.mjs）
 function toTraditional(text) {

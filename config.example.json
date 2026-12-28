@@ -23,5 +23,8 @@
   "idleCompactMinTokens": 80000,
   "asrUrl": "",
   "asrModel": "qwen3-asr",
-  "asrTimeoutMs": 90000
+  "asrTimeoutMs": 90000,
+  "translateUrl": "",
+  "translateModel": "qwen4-35b-a3b",
+  "translateTimeoutMs": 90000
 }

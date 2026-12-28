@@ -22,6 +22,7 @@ function makeCore(over = {}) {
     state, run, summarize,
     stageSticker: (p) => '/stage/s/' + p,
     stagePhoto: (p) => '/stage/p/' + p,
+    translate: over.translate || null,
     log: (...a) => logs.push(a.join(' ')),
     now: () => 1_000_000,
   });
@@ -92,6 +93,32 @@ test('language guard: English reply re-asked in same session, Chinese rewrite us
   assert.equal(plan.reply, '行程照舊，三件事要守住。');
   assert.equal(prompts.length, 2);
   assert.match(prompts[1], /系統提醒/);
+});
+
+test('language guard: an independent translation replaces an English reply (no same-session retry)', async () => {
+  const prompts = []; const seen = [];
+  const { core } = makeCore({
+    run: async (text) => { prompts.push(text); return { reply: 'Off the board is fine, today schedule only has three hard nails left.', sessionId: 'ses_1' }; },
+    translate: async (t) => { seen.push(t); return { ok: true, text: '行程照舊，三件事要守住。' }; },
+  });
+  const plan = await core.respond({ chKey: 'c', userId: 'u', parts: ['schedule?'] });
+  assert.equal(plan.ok, true);
+  assert.equal(plan.reply, '行程照舊，三件事要守住。');
+  assert.equal(prompts.length, 1);
+  assert.equal(seen.length, 1);
+  assert.match(seen[0], /hard nails/);
+});
+
+test('language guard: translation failure falls back to the same-session rewrite', async () => {
+  const prompts = []; let n = 0;
+  const { core } = makeCore({
+    run: async (text) => { prompts.push(text); n++; if (n === 1) return { reply: 'Off the board is fine, today schedule only has three hard nails left.', sessionId: 'ses_1' }; return { reply: '行程照舊，三件事要守住。', sessionId: 'ses_1' }; },
+    translate: async () => ({ ok: false, error: 'HTTP 503' }),
+  });
+  const plan = await core.respond({ chKey: 'c', userId: 'u', parts: ['schedule?'] });
+  assert.equal(plan.ok, true);
+  assert.equal(plan.reply, '行程照舊，三件事要守住。');
+  assert.equal(prompts.length, 2);
 });
 
 test('language guard: gives up after 2 attempts and sends as-is', async () => {
