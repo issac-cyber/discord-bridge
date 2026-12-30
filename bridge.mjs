@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 // Discord ↔ local AI agent bridge: forwards Discord messages to a local agent CLI and posts the reply back.
-// 官方 Discord Bot API（discord.js）→ opencode run（discord-big-fat-fish agent，固定 session 續傳）→ 只送最終文字
-// 帶 liveness 功能（NICK-159/dafeiyu-discord 移植）：心情、[react]/[mood]/[followup] 標籤、叫名觸發、上線作息。
-// 設定：~/.config/discord-bridge/config.json；token 在 ~/.config/discord-bridge/token（0600）。
+// Discord Bot API (discord.js) → opencode run (one fixed session per channel) → final reply text only.
+// Liveness (inspired by NICK-159/dafeiyu-discord, concept only): mood, [react]/[mood]/[followup] tags, name triggers, presence.
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -10,7 +9,7 @@ import crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { Client, GatewayIntentBits, ActivityType, ChannelType, Partials } from 'discord.js';
+import { Client, GatewayIntentBits, ActivityType, ChannelType, Partials, ApplicationCommandOptionType, InteractionContextType, ApplicationCommandType, ActionRowBuilder, ButtonBuilder, ButtonStyle, AttachmentBuilder, MessageFlags } from 'discord.js';
 import { createConversationState } from './lib/conversation-state.mjs';
 import { pickFinalReply } from './lib/reply-protocol.mjs';
 import { createConversationCore, hkNow, failureMessage } from './lib/conversation-core.mjs';
@@ -18,6 +17,14 @@ import { shouldIdleCompact } from './lib/idle-compact.mjs';
 import { formatReplyQuote } from './lib/reply-quote.mjs';
 import { isAudioAttachment, transcribeAudio, formatVoicePart } from './lib/asr.mjs';
 import { translateToChinese } from './lib/translate.mjs';
+import { toVoiceScript, spokenFallback, moodDirection, effectiveDirections } from './lib/voice-script.mjs';
+import { voiceModeOf, withVoiceMode, parseVoiceArg, shouldVoiceReply, describeVoiceMode } from './lib/voice-mode.mjs';
+import { toVoiceNote } from './lib/voice-note.mjs';
+import { concatWavBuffers } from './lib/wav.mjs';
+import { requestSpeech } from './lib/tts.mjs';
+import { planBurst, burstDelayMs } from './lib/burst.mjs';
+import { parseReminderTime, addReminder, takeDue, splitDueForDelivery, removeReminder, recordFailure, formatReminderWhen } from './lib/reminders.mjs';
+import { collectUnanswered } from './lib/recover.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CFG_DIR = path.join(os.homedir(), '.config/discord-bridge');
@@ -29,6 +36,12 @@ const SESSIONS_PATH = path.join(STATE_DIR, 'sessions.json');
 const MOODS_PATH = path.join(STATE_DIR, 'moods.json');
 const LAST_PATH = path.join(STATE_DIR, 'last-interaction.json');
 const OWNER_PATH = path.join(STATE_DIR, 'owner.json');
+const RECOVERY_PATH = path.join(STATE_DIR, 'recovery.json');
+const LAST_INPUT_PATH = path.join(STATE_DIR, 'last-input.json');
+const VOICE_PATH = path.join(STATE_DIR, 'voice.json');
+const DIARY_PATH = path.join(STATE_DIR, 'diary.json');
+const REMINDERS_PATH = path.join(STATE_DIR, 'reminders.json');
+const MOOD_MODE_PATH = path.join(STATE_DIR, 'mood-mode.json');
 
 function load(p, d) { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return d; } }
 function save(p, v, mode = 0o600) { fs.writeFileSync(p, JSON.stringify(v), { mode }); }
@@ -41,7 +54,7 @@ function isAllowedUser(uid) { return String(uid) === String(ownerId) || allowedU
 // 六個狀態 store（session／mood／lastInter／stickerGap／冷卻／queue）收進一個 conversation-state module。
 const state = createConversationState({
   cfg,
-  paths: { sessions: SESSIONS_PATH, moods: MOODS_PATH, lastInter: LAST_PATH },
+  paths: { sessions: SESSIONS_PATH, moods: MOODS_PATH, lastInter: LAST_PATH, diary: DIARY_PATH, moodMode: MOOD_MODE_PATH },
   log,
 });
 
@@ -63,7 +76,7 @@ function translateReply(text) {
   return translateToChinese(text, { url: cfg.translateUrl, model: cfg.translateModel || 'qwen4-35b-a3b', timeoutMs: cfg.translateTimeoutMs ?? 90000 });
 }
 
-// ── 文字清理（同 signal-bridge）：markdown 殘留、opencc 轉繁（其餘協議解析在 lib/reply-protocol.mjs）
+// ── 文字清理：markdown 殘留、opencc 轉繁（其餘協議解析在 lib/reply-protocol.mjs）
 function toTraditional(text) {
   try {
     return execFileSync('python3', ['-c', 'import sys,opencc; sys.stdout.write(opencc.OpenCC("s2t").convert(sys.stdin.read()))'], { input: text, encoding: 'utf8', timeout: 10000 });
@@ -103,7 +116,7 @@ function stagePhoto(raw) {
     if (!inRoot) return null;
     const st = fs.statSync(p);
     const ext = path.extname(p).toLowerCase();
-    if (!st.isFile() || st.size > PHOTO_MAX_BYTES || !['.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(ext)) return null;
+    if (!st.isFile() || st.size > PHOTO_MAX_BYTES || !['.png', '.jpg', '.jpeg', '.webp', '.gif', '.wav'].includes(ext)) return null;
     fs.mkdirSync(PHOTO_STAGE, { recursive: true });
     const dst = path.join(PHOTO_STAGE, crypto.createHash('sha1').update(p).digest('hex').slice(0, 12) + ext);
     if (!fs.existsSync(dst) || fs.statSync(dst).size !== st.size) fs.copyFileSync(p, dst);
@@ -119,9 +132,8 @@ function cleanEnv() {
     PATH: cfg.path || '/usr/local/bin:/usr/bin:/bin',
     XDG_RUNTIME_DIR: '/run/user/' + process.getuid(),
     LANG: 'C.UTF-8',
-    // 2026-12-26：唔載入 workspace 的 AGENTS.md（126,765 chars ≈ 半個 initial prompt；chat bot 用唔著整張 topic 索引）。
-    // 代價：項目 .opencode/opencode.jsonc（nekowhale-stickers MCP）也不再載入；agent 檔改由全局 symlink
-    // the agent definition file is symlinked into ~/.config/opencode/agents/。實測 initial prompt 235.6k → 113.0k（MCP deny）→ 39.3k tokens。
+    // Skip the project's own AGENTS.md / project config so a chat bot starts with a small prompt;
+    // put your agent definition under ~/.config/opencode/agents/ instead.
     OPENCODE_DISABLE_PROJECT_CONFIG: '1',
     ...(cfg.opencodeConfig ? { OPENCODE_CONFIG: cfg.opencodeConfig } : {}),
   };
@@ -208,7 +220,7 @@ async function sheetIfAnimated(relOrAbs) {
   try {
     const abs = path.isAbsolute(relOrAbs) ? relOrAbs : path.resolve(cfg.workspaceDir, relOrAbs);
     const outAbs = abs.replace(/(\.[a-z0-9]+)$/i, '') + '.sheet.png';
-    const n = parseInt(execFileSync('python3', [path.resolve(cfg.workspaceDir, 'projects/signal-bridge/make-contact-sheet.py'), abs, outAbs], { encoding: 'utf8', timeout: 20000 }).trim(), 10);
+    const n = parseInt(execFileSync('python3', [path.resolve(cfg.workspaceDir, 'make-contact-sheet.py'), abs, outAbs], { encoding: 'utf8', timeout: 20000 }).trim(), 10);
     if (!n || n < 2 || !fs.existsSync(outAbs)) return null;
     return { path: path.relative(cfg.workspaceDir, outAbs), frames: n };
   } catch { return null; }
@@ -294,6 +306,131 @@ function contextStats(sid) {
   } catch (e) { return { error: e.message }; }
 }
 
+// /recap：讀最近一次 compaction summary 嘅文字（message.summary=1 嘅 assistant 訊息，text part）。
+function summaryText(sessionId) {
+  if (!sessionId) return null;
+  try {
+    const db = new DatabaseSync(OC_DB, { readOnly: true });
+    const row = db.prepare("select id from message where session_id=? and json_extract(data,'$.summary')=1 order by time_created desc limit 1").get(sessionId);
+    if (!row) { db.close(); return null; }
+    const p = db.prepare("select data from part where message_id=? and json_extract(data,'$.type')='text' order by id desc limit 1").get(row.id);
+    db.close();
+    if (!p) return null;
+    return JSON.parse(p.data).text || null;
+  } catch { return null; }
+}
+
+// /retry 與失敗訊息「再試一次」共用：上次輸入存檔（parts/imgs 都是純 JSON，圖片路徑在 .scratch/discord-inbox/ 仍在）。
+function loadLastInput() { try { return load(LAST_INPUT_PATH, {}); } catch { return {}; } }
+function saveLastInput(chKey, parts, imgs) {
+  try {
+    const all = loadLastInput();
+    all[chKey] = { parts: (parts || []).slice(-8), imgs: (imgs || []).slice(-8), ts: Date.now() };
+    save(LAST_INPUT_PATH, all);
+  } catch (e) { log('儲存 last-input 失敗:', e && e.message); }
+}
+
+// 語音回覆（2026-12-29；2026-12-30 三態）：文字 → 本機 radiance breeze-tts2（/v1/audio/speech）→ wav 附件。
+// voice.json 三態：'on' 全回語音、'mirror' 用戶傳語音才回語音、'off'；舊布林 true 當 'on'（見 lib/voice-mode.mjs）。
+function voiceMode(chKey) { return voiceModeOf(load(VOICE_PATH, {}), chKey); }
+function setVoice(chKey, mode) {
+  save(VOICE_PATH, withVoiceMode(load(VOICE_PATH, {}), chKey, mode));
+  return mode;
+}
+// 語音稿（2026-12-30 用戶要求）：voice on 時唔再直讀文字回覆（markdown／清單／連結念出嚟好機械），
+// 先用一次無歷史 LLM call 改寫成「講出口」嘅口語講稿，再交 TTS；改寫失敗才退回舊的剝 markdown 直讀。
+// 演出感（2026-12-30）：講稿口吻跟目前心情（傳 mood 入 prompt，可帶 [笑]/[叹气] 等演出標籤），
+// 另外 moodDirection(mood) 出的一句 Voice Direction（≤25 字）隨 TTS request 送 instructions + guidance_scale 4。
+async function voiceInputFor(reply, mood = '平靜') {
+  const maxChars = cfg.voiceMaxChars ?? 400;
+  const url = cfg.voiceScriptUrl || cfg.translateUrl;
+  if (url) {
+    const r = await toVoiceScript(reply, {
+      url,
+      model: cfg.voiceScriptModel || cfg.translateModel || 'qwen4-35b-a3b',
+      timeoutMs: cfg.voiceScriptTimeoutMs ?? 90000,
+      maxChars,
+      mood,
+    });
+    if (r.ok) return { text: r.text, mode: 'script', lines: r.lines || null };
+    log('語音稿改寫失敗（退直讀）:', r.error);
+  }
+  return { text: spokenFallback(reply, maxChars), mode: 'raw', lines: null };
+}
+
+async function ttsRequest(input, direction = null) {
+  // 預設走本地 TTS relay（tts-relay-8880 → breeze-tts2），voice `xiaozhen` 是預設聲線；
+  // cfg.ttsUrl / cfg.ttsVoice 可覆蓋。
+  // requestSpeech 不會拋錯（fetch reject／timeout 都回 null），逐句合成失敗才退得到單次合成。
+  return requestSpeech({
+    url: cfg.ttsUrl || 'http://127.0.0.1:8880/v1/audio/speech',
+    model: cfg.ttsModel || 'breeze-tts2',
+    voice: cfg.ttsVoice || 'xiaozhen',
+    maxChars: cfg.voiceMaxChars ?? 400,
+    timeoutMs: cfg.ttsTimeoutMs ?? 120000,
+    log,
+  }, input, direction);
+}
+
+async function synthesizeVoice(text, direction = null) {
+  const buf = await ttsRequest(text, direction);
+  if (!buf) return null;
+  const out = path.join(os.tmpdir(), 'discord-bridge-voice-' + Date.now() + '.wav');
+  fs.writeFileSync(out, buf);
+  return out;
+}
+
+// 逐句 Voice Direction（2026-12-30）：講稿每句各自帶指示（無就 moodDirection(mood)）併發 2 合成，
+// 拼成一個 wav；任何一句失敗或拼接失敗退單次合成。
+async function synthesizeVoiceScript(vi, mood) {
+  const lines = Array.isArray(vi.lines) ? vi.lines.filter((l) => l && l.text) : [];
+  const { base, directions } = effectiveDirections(lines, mood, { voiceDirection: cfg.voiceDirection !== false });
+  if (cfg.voicePerSentence !== false && lines.length > 1) {
+    const bufs = new Array(lines.length);
+    let idx = 0;
+    const worker = async () => {
+      while (idx < lines.length) {
+        const i = idx++;
+        bufs[i] = await ttsRequest(lines[i].text, directions[i]);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(2, lines.length) }, worker));
+    if (bufs.every((b) => b && b.length)) {
+      try {
+        const out = path.join(os.tmpdir(), 'discord-bridge-voice-' + Date.now() + '.wav');
+        fs.writeFileSync(out, concatWavBuffers(bufs));
+        return out;
+      } catch (e) { log('逐句合成拼接失敗，退單次合成:', e && e.message); }
+    } else log('逐句合成失敗，退單次合成');
+  }
+  // 單句有自帶 dir 都用它；無 lines（raw fallback）用 base；voiceDirection:false 時 base=null。
+  const singleDir = lines.length === 1 ? directions[0] : base;
+  return synthesizeVoice(vi.text, singleDir);
+}
+
+// /ping 用：上次模型回覆耗時（handleMessage 每次 respond 後記）。
+let lastReply = null;
+
+async function pingReport() {
+  const up = process.uptime();
+  const lines = [];
+  lines.push('bridge uptime: ' + Math.floor(up / 60) + ' 分 ' + Math.floor(up % 60) + ' 秒');
+  lines.push('Discord gateway ping: ' + (client.ws && client.ws.ping >= 0 ? client.ws.ping + ' ms' : 'n/a'));
+  for (const [name, url] of [['llama-swap :8003', 'http://127.0.0.1:8003/v1/models'], ['engine :8008', 'http://127.0.0.1:8008/v1/models']]) {
+    const t0 = Date.now();
+    try {
+      const r = await fetch(url, { signal: AbortSignal.timeout(2500) });
+      const j = await r.json().catch(() => null);
+      const n = j && Array.isArray(j.data) ? j.data.length : '?';
+      lines.push(name + ': HTTP ' + r.status + '｜' + (Date.now() - t0) + 'ms｜models ' + n);
+    } catch (e) { lines.push(name + ': ✗ ' + (e && e.message ? e.message : String(e))); }
+  }
+  lines.push('opencode bin: ' + (fs.existsSync(cfg.opencodeBin) ? 'OK' : '✗ 不存在') + '（' + cfg.opencodeBin + '）');
+  lines.push('model: ' + cfg.model + '｜variant ' + (cfg.variant || 'xhigh') + '｜agent ' + cfg.agent);
+  lines.push('上次模型回覆耗時: ' + (lastReply ? (lastReply.ms / 1000).toFixed(1) + 's（' + new Date(lastReply.at).toISOString() + '）' : '未記錄'));
+  return '```\n' + lines.join('\n') + '\n```';
+}
+
 function contextLine(sid) {
   const cs = contextStats(sid);
   if (!cs) return '未開 session。';
@@ -370,20 +507,84 @@ if (cfg.idleCompact !== false) {
   setInterval(() => { idleCompactSweep().catch((e) => log('閒置壓縮出錯:', e && e.message)); }, cfg.idleCompactCheckMs ?? 60000).unref?.();
 }
 
-async function handleCommand(msg, text) {
-  log('指令:', text.slice(0, 40));
-  const [cmd, ...rest] = text.slice(1).trim().split(/\s+/);
-  const chKey = msg.channelId;
-  const out = async (s) => { try { await msg.reply({ content: s, allowedMentions: { parse: [] } }); } catch (e) { log('指令回覆失敗:', e.message); } };
+// 指令主體（transport-agnostic）：`!` 文字指令（handleCommand）與 `/` slash 指令（interactionCreate）共用。
+async function executeCommand(cmd, rest, { chKey, userId, out, channel }) {
   if (cmd === 'help') {
-    return out('指令：!help · !status · !context · !compact（手動壓縮本 channel context）· !new（開新 session）· !mood ／ !mood <心情詞>');
+    return out([
+      '**指令一覽**（`/` slash 選單與 `!` 前綴都可以）',
+      '',
+      '**對話**',
+      '- `/help` — 顯示這份清單',
+      '- `/new` — 開新對話（清本頻道 session；TDAI 記憶保留）',
+      '- `/retry` — 用上一條輸入重新生成回覆（包括圖片）',
+      '- `/context` — 本頻道 session 上次 call 的 token 用量、compact 次數與門檻',
+      '- `/compact` — 手動壓縮本頻道 context（跑一次模型摘要，幾十秒）',
+      '- `/recap` — 對話回顧摘要（順手壓縮 context，幾十秒）',
+      '- `/ping` — 健康檢查：bridge uptime、Discord ping、模型端點、上次回覆耗時',
+      '- `/status` — 連線、模型、心情、token 用量',
+      '',
+      '**心情與語音**',
+      '- `/mood` — 查看目前心情與模式（自動判斷／手動固定）',
+      '- `/mood <詞>` — 手動固定心情（例：開心、害羞、不爽、火大、平靜）；影響回覆語氣與語音演出。一般 25 分鐘衰減，火大類 5 分鐘',
+      '- `/mood auto` — 交回自動：每輪由 bot 回覆最後一行的 [mood:…] 標籤決定心情（必填）',
+      '- `/voice` — 查看語音模式',
+      '- `/voice on` — 每次文字回覆都另附一條語音（改寫成口語講稿、跟心情調語氣，逐句合成再送出）',
+      '- `/voice mirror` — 只在你傳語音訊息時才回語音',
+      '- `/voice off` — 關閉語音回覆',
+      '',
+      '**提醒**',
+      '- `/remind <時間> <內容>` — 設一次提醒。時間寫 `30m`／`1h30m`／`2d` 或 `HH:MM`（香港時間，已過或剛好到就順延一日）；例：`/remind 30m 收衫`',
+      '- `/reminders` — 列出未到期的提醒',
+      '- `/unremind <id>` — 取消一個提醒',
+      '',
+      '**其他**',
+      '- 右鍵 bot 的訊息 →「問這句」— 把那句當作提問',
+      '- 傳圖片 — 會看圖回答；傳 Discord 語音訊息會自動轉錄成文字',
+      '- 用 Discord「回覆」引用某句 — bot 看得到被引用的原文',
+      '- 長回覆會分段連發；貼圖平均每 3–4 條訊息一張',
+    ].join('\n'));
+  }
+  if (cmd === 'retry') {
+    const ok = triggerRetry(chKey, channel, userId);
+    return out(ok ? '重試中…會用返上一條輸入再生成一次。' : '未有可重試的輸入（重啟後未接收過訊息，或未講過話）。');
+  }
+  if (cmd === 'ping') {
+    return out(await pingReport());
+  }
+  if (cmd === 'recap') {
+    const sid = state.sessionOf(chKey);
+    if (!sid) return out('未開 session。');
+    await out('整理緊對話回顧（要跑一次模型摘要，可能幾十秒）…');
+    try {
+      const before = contextStats(sid);
+      const beforeN = before && !before.error ? before.compactions : 0;
+      const r = await summarizeSession(sid);
+      if (!r.ok) return out('❌ recap 失敗：' + r.status + ' ' + r.body);
+      let txt = null;
+      for (let i = 0; i < 16 && !txt; i++) {
+        await new Promise((res) => setTimeout(res, 500));
+        const cs = contextStats(sid);
+        if (cs && !cs.error && cs.compactions > beforeN) txt = summaryText(sid);
+      }
+      if (!txt) return out('摘要跑完但讀不到摘要文字（DB 未見新 summary）。');
+      for (const c of chunks('**對話回顧**\n\n' + txt)) await out(c);
+    } catch (e) { return out('❌ recap 出錯：' + e.message); }
+  }
+  if (cmd === 'voice') {
+    const mode = parseVoiceArg(rest[0]);
+    if (mode) {
+      setVoice(chKey, mode);
+      return out('語音回覆：' + describeVoiceMode(mode));
+    }
+    if (rest[0]) return out('用法：/voice on|mirror|off（目前：' + describeVoiceMode(voiceMode(chKey)) + '）');
+    return out('語音回覆：' + describeVoiceMode(voiceMode(chKey)) + '。打 /voice on（每次都回語音）、/voice mirror（用戶傳語音才回語音）或 /voice off 關。');
   }
   if (cmd === 'status') {
     const lines = [
       'channel: ' + chKey,
       'session: ' + (state.sessionOf(chKey) || '(未開)'),
       'model: ' + cfg.model + ' / variant ' + (cfg.variant || 'xhigh') + ' / agent ' + cfg.agent,
-      'mood: ' + state.moodOf(chKey, msg.author.id),
+      'mood: ' + state.moodOf(chKey, userId) + '（' + (state.moodModeOf(chKey, userId) === 'manual' ? '手動固定' : '自動') + '）',
       'stickerGap: ' + (state.stickerGapOf(chKey) ?? 'n/a') + ' / minGap ' + (cfg.stickerMinGap ?? 2),
     ];
     const cs = contextStats(state.sessionOf(chKey));
@@ -423,12 +624,157 @@ async function handleCommand(msg, text) {
     return out(contextLine(state.sessionOf(chKey)));
   }
   if (cmd === 'mood') {
-    if (!rest.length) return out('目前心情：' + state.moodOf(chKey, msg.author.id));
-    state.setMood(chKey, msg.author.id, rest.join(' '));
-    return out('心情已設：' + state.moodOf(chKey, msg.author.id));
+    const modeLabel = () => (state.moodModeOf(chKey, userId) === 'manual' ? '手動固定' : '自動判斷');
+    if (!rest.length) return out('目前心情：' + state.moodOf(chKey, userId) + '（模式：' + modeLabel() + '）');
+    if (String(rest[0]).toLowerCase() === 'auto') {
+      state.setMoodMode(chKey, userId, 'auto');
+      state.setMood(chKey, userId, '平靜');
+      return out('心情模式：自動（每輪由回覆最後一行的 [mood:…] 標籤決定；漏寫就沿用上次心情）。');
+    }
+    state.setMoodMode(chKey, userId, 'manual');
+    state.setMood(chKey, userId, rest.join(' '));
+    return out('心情已設（手動固定）：' + state.moodOf(chKey, userId) + '。打 /mood auto 交回自動。');
   }
-  return out('未知指令。打 !help 看指令列表。');
+  if (cmd === 'remind') {
+    const when = rest[0] || '';
+    const text = rest.slice(1).join(' ').trim().slice(0, 200);
+    if (!when || !text) return out('用法：/remind <時間> <內容>（例：/remind 30m 收衫；/remind 18:00 出門）');
+    const p = parseReminderTime(when, Date.now());
+    if (!p.ok) return out(p.error);
+    const { store, item } = addReminder(load(REMINDERS_PATH, { nextId: 1, items: [] }), { chId: chKey, userId, dueAt: p.dueAt, text, now: Date.now() });
+    save(REMINDERS_PATH, store);
+    log('提醒已設:', item.id, formatReminderWhen(item.dueAt), text.slice(0, 40));
+    return out('好，會在 ' + formatReminderWhen(item.dueAt) + ' 提醒你：#' + item.id + ' ' + text);
+  }
+  if (cmd === 'reminders') {
+    const store = load(REMINDERS_PATH, { nextId: 1, items: [] });
+    const items = (store.items || []).filter((it) => it.chId === chKey).sort((a, b) => a.dueAt - b.dueAt).slice(0, 10);
+    if (!items.length) return out('未有提醒。');
+    return out(['**提醒清單**', ...items.map((it) => '#' + it.id + ' ' + formatReminderWhen(it.dueAt) + ' ' + it.text)].join('\n'));
+  }
+  if (cmd === 'unremind') {
+    const r = removeReminder(load(REMINDERS_PATH, { nextId: 1, items: [] }), rest[0], chKey);
+    if (r.removed) save(REMINDERS_PATH, r.store);
+    return out(r.removed ? '已取消 #' + rest[0] : '找不到 #' + (rest[0] || '?'));
+  }
+  return out('未知指令。打 /help 看指令列表。');
 }
+
+async function handleCommand(msg, text) {
+  log('指令:', text.slice(0, 40));
+  const [cmd, ...rest] = text.slice(1).trim().split(/\s+/);
+  const out = async (s) => { try { await msg.reply({ content: s, allowedMentions: { parse: [] } }); } catch (e) { log('指令回覆失敗:', e.message); } };
+  return executeCommand(cmd, rest, { chKey: msg.channelId, userId: msg.author.id, out, channel: msg.channel });
+}
+
+// ── Slash 指令（2026-12-29 用戶要求）：Discord 原生 `/` 選單；定義與 `!` 文字指令共用 executeCommand。
+const SLASH_CONTEXTS = [InteractionContextType.Guild, InteractionContextType.BotDM, InteractionContextType.PrivateChannel];
+const SLASH_COMMANDS = [
+  { name: 'help', description: '顯示指令列表', contexts: SLASH_CONTEXTS },
+  { name: 'status', description: '連線／模型／心情／token 用量等狀態', contexts: SLASH_CONTEXTS },
+  { name: 'context', description: '本頻道 session 上次 call 的 token 用量與 compact 次數', contexts: SLASH_CONTEXTS },
+  { name: 'compact', description: '手動壓縮本頻道的 context（要跑一次模型摘要）', contexts: SLASH_CONTEXTS },
+  { name: 'new', description: '開新對話 session（TDAI 記憶保留）', contexts: SLASH_CONTEXTS },
+  { name: 'retry', description: '用上一條輸入重新生成一次回覆（包括圖片）', contexts: SLASH_CONTEXTS },
+  { name: 'ping', description: '健康檢查：bridge／Discord／opencode／模型端點', contexts: SLASH_CONTEXTS },
+  { name: 'recap', description: '替本頻道對話做一次回顧摘要（會順手壓縮 context）', contexts: SLASH_CONTEXTS },
+  {
+    name: 'voice',
+    description: '語音回覆模式',
+    options: [{ type: ApplicationCommandOptionType.String, name: 'state', description: 'on / mirror / off；不填＝查看', required: false }],
+    contexts: SLASH_CONTEXTS,
+  },
+  {
+    name: 'mood',
+    description: '查看或設定目前心情',
+    options: [{ type: ApplicationCommandOptionType.String, name: 'word', description: '心情詞（例：開心）或 auto；不填＝查看', required: false, autocomplete: true }],
+    contexts: SLASH_CONTEXTS,
+  },
+  {
+    name: 'remind',
+    description: '設一個提醒（時間＋內容）',
+    options: [
+      { type: ApplicationCommandOptionType.String, name: 'when', description: '30m／1h30m／2d／HH:MM（香港時間）', required: true },
+      { type: ApplicationCommandOptionType.String, name: 'what', description: '提醒內容', required: true },
+    ],
+    contexts: SLASH_CONTEXTS,
+  },
+  { name: 'reminders', description: '列出未到期的提醒', contexts: SLASH_CONTEXTS },
+  {
+    name: 'unremind',
+    description: '取消一個提醒',
+    options: [{ type: ApplicationCommandOptionType.String, name: 'id', description: '提醒編號（/reminders 看得到）', required: true }],
+    contexts: SLASH_CONTEXTS,
+  },
+  { name: '問這句', type: ApplicationCommandType.Message, contexts: SLASH_CONTEXTS },
+];
+
+// /mood autocomplete：心情詞建議（自由輸入仍然接受）。
+const MOOD_WORDS = ['auto', '開心', '平靜', '害羞', '不爽', '火大', '委屈', '得意', '撒嬌', '想睡', '肚餓'];
+
+async function registerSlashCommands() {
+  try {
+    if (!client.application) { log('註冊 slash 指令：client.application 未就緒，略過'); return; }
+    await client.application.commands.set(SLASH_COMMANDS);
+    log('已註冊 slash 指令：' + SLASH_COMMANDS.map((c) => '/' + c.name).join(' '));
+  } catch (e) {
+    log('註冊 slash 指令失敗:', e && e.message ? e.message : String(e));
+  }
+}
+
+client.on('interactionCreate', async (interaction) => {
+  try {
+    if (interaction.isAutocomplete()) {
+      if (interaction.commandName === 'mood') {
+        const q = String(interaction.options.getFocused() || '').toLowerCase();
+        const hit = MOOD_WORDS.filter((w) => !q || w.includes(q) || q.includes(w)).slice(0, 25).map((w) => ({ name: w, value: w }));
+        await interaction.respond(hit);
+      }
+      return;
+    }
+    if (interaction.isButton()) {
+      if (interaction.customId !== 'retry') return;
+      if (!isAllowedUser(interaction.user.id)) { await interaction.reply({ content: '未授權。', ephemeral: true }); return; }
+      const ok = triggerRetry(interaction.channelId, interaction.channel, interaction.user.id);
+      await interaction.reply({ content: ok ? '重試中…（用返上一條輸入）' : '未有可重試的輸入。', ephemeral: true });
+      return;
+    }
+    if (interaction.isMessageContextMenuCommand()) {
+      if (!isAllowedUser(interaction.user.id)) { await interaction.reply({ content: '未授權。', ephemeral: true }); return; }
+      const target = interaction.targetMessage;
+      const hasAtt = !!(target.attachments && target.attachments.size);
+      if (!(target.content || '').trim() && !hasAtt) {
+        await interaction.reply({ content: '這條訊息冇文字又冇附件，冇嘢可以問。', ephemeral: true });
+        return;
+      }
+      log('指令: 右鍵問句', JSON.stringify((target.content || '').slice(0, 40)));
+      await interaction.reply({ content: '收到，問緊…', ephemeral: true });
+      enqueueBurst(interaction.channelId, target);
+      return;
+    }
+    if (!interaction.isChatInputCommand()) return;
+    if (!isAllowedUser(interaction.user.id)) {
+      await interaction.reply({ content: '未授權。', ephemeral: true });
+      return;
+    }
+    log('指令: /' + interaction.commandName);
+    await interaction.deferReply();
+    let first = true;
+    const out = async (s) => {
+      try {
+        const payload = { content: s, allowedMentions: { parse: [] } };
+        if (first) { first = false; await interaction.editReply(payload); }
+        else await interaction.followUp(payload);
+      } catch (e) { log('指令回覆失敗:', e.message); }
+    };
+    const rest = ['word', 'state', 'when', 'what', 'id'].map((k) => interaction.options.getString(k)).filter((v) => v != null && v !== '');
+    await state.enqueue(interaction.channelId, () => executeCommand(interaction.commandName, rest, {
+      chKey: interaction.channelId, userId: interaction.user.id, out, channel: interaction.channel,
+    }));
+  } catch (e) {
+    log('interaction 出錯:', e && e.stack ? e.stack.split('\n')[0] : e);
+  }
+});
 
 // Discord「回覆」引用（2026-12-28）：用戶回覆某一句時，讀 message.reference 抓原訊息，
 // 把那句原文以一行前綴加入 prompt。抓不到（已刪／超時／權限）就照常處理，不阻塞回覆。
@@ -462,6 +808,31 @@ async function replyQuoteFor(msg) {
   }
 }
 
+// /retry 與失敗訊息「再試一次」按鈕（2026-12-29）：由存檔輸入砌一條 pseudo 訊息，直接餵返管線。
+function makePseudoMsg(channel, userId, prebuilt) {
+  return {
+    channelId: channel.id,
+    channel,
+    guild: channel.guild ?? null,
+    author: { id: userId, bot: false, username: 'retry' },
+    content: '',
+    attachments: new Map(),
+    mentions: { users: new Map() },
+    reference: null,
+    prebuilt,
+    reply: async (payload) => channel.send(payload),
+    react: async () => {},
+  };
+}
+function triggerRetry(chKey, channel, userId) {
+  const li = loadLastInput()[chKey];
+  if (!li || ((!li.parts || !li.parts.length) && (!li.imgs || !li.imgs.length))) return false;
+  if (!channel) return false;
+  const pm = makePseudoMsg(channel, userId, { parts: li.parts || [], imgs: li.imgs || [] });
+  state.submitInput(chKey, pm, () => state.enqueue(chKey, () => handleMessage(chKey)));
+  return true;
+}
+
 async function handleMessage(chId) {
   // 一個 turn 一個最終回覆（2026-12-26）：run 期間新到的 input 入 pending，唔會另開 turn；
   // run 完後若見 pending 就唔發、合併重寫，直到靜止（settle）才送出唯一一條。
@@ -472,26 +843,40 @@ async function handleMessage(chId) {
     let merge = false;
     const drafts = []; // 被新 input 取代、尚未送出的回覆草稿（merge 時交給模型合併重寫）
     const priorInputs = []; // 本 turn 之前各輪的用戶輸入（merge prompt 要用，確保舊問題唔會漏）
+    const turnParts = []; // 本 turn 累積的輸入（/retry 用）
+    const turnImgs = [];
+    let turnVoiceN = 0;
     while (true) {
       const msgs = state.takePendingInputs(chId);
       if (!msgs.length) break;
       const msg = msgs[msgs.length - 1]; // 回覆引用最後一句
 
       const parts = [];
+      let voiceN = 0;
+      const imgs = [];
+      let hasReal = false;
       for (const m of msgs) {
+        if (m.prebuilt) {
+          parts.push(...(m.prebuilt.parts || []));
+          imgs.push(...(m.prebuilt.imgs || []));
+          continue;
+        }
+        hasReal = true;
         const text = m.content.replace(/<@!?\d+>/g, '').trim();
         const quote = await replyQuoteFor(m);
         if (quote) log('回覆引用:', JSON.stringify(quote.slice(0, 80)));
         const full = quote && text ? quote + '\n' + text : (quote || text);
         if (full) parts.push(full);
+        const v = await downloadAudioParts(m); voiceN += v.length; turnVoiceN += v.length; parts.push(...v);
+        imgs.push(...await downloadAttachments(m));
       }
-      let voiceN = 0;
-      for (const m of msgs) { const v = await downloadAudioParts(m); voiceN += v.length; parts.push(...v); }
-      const imgs = [];
-      for (const m of msgs) imgs.push(...await downloadAttachments(m));
       if (!parts.length && !imgs.length) continue;
+      if (hasReal) {
+        turnParts.push(...parts); turnImgs.push(...imgs);
+        saveLastInput(chId, turnParts, turnImgs);
+      }
 
-      log('收到 ->', JSON.stringify(parts.join(' | ').slice(0, 100)), msgs.length > 1 ? `（合併 ${msgs.length} 條）` : '', voiceN ? `＋語音 ${voiceN}` : '', imgs.length ? `＋圖 ${imgs.length}` : '', merge ? '（同一 turn 追加）' : '');
+      log('收到 ->', JSON.stringify(parts.join(' | ').slice(0, 100)), msgs.length > 1 ? `（合併 ${msgs.length} 條）` : '', voiceN ? `＋語音 ${voiceN}` : '', imgs.length ? `＋圖 ${imgs.length}` : '', merge ? '（同一 turn 追加）' : '', msg.prebuilt ? '（retry）' : '');
 
       if (cfg.typing !== false && !t) {
         try { await msg.channel.sendTyping(); } catch {}
@@ -499,7 +884,9 @@ async function handleMessage(chId) {
       }
 
       // 決策全在 conversation-core module（重試、語言守門、merge）；這裡只做 Discord 的送出。
+      const respT0 = Date.now();
       const plan = await core.respond({ chKey: chId, userId: msg.author.id, parts, imgs, merge: merge ? (drafts.length ? drafts : true) : false, priorInputs: merge ? priorInputs.slice() : [] });
+      lastReply = { ms: Date.now() - respT0, at: Date.now() };
       {
         const inpDesc = [parts.join('；'), imgs.length ? `（圖 ${imgs.length} 張）` : ''].filter(Boolean).join(' ');
         if (inpDesc) priorInputs.push(inpDesc);
@@ -507,7 +894,11 @@ async function handleMessage(chId) {
       if (!plan.ok) {
         if (state.hasPendingInputs(chId)) { merge = true; continue; }
         stopTyping();
-        await msg.reply(failureMessage(plan.error));
+        const row = new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId('retry').setLabel('再試一次').setStyle(ButtonStyle.Primary),
+        );
+        try { await msg.reply({ content: failureMessage(plan.error), components: [row] }); }
+        catch { await msg.reply(failureMessage(plan.error)); }
         break;
       }
       // run 期間（或 settle 等待期間）有新 input → 唔發呢一條，把草稿交給下一輪合併重寫
@@ -528,15 +919,56 @@ async function handleMessage(chId) {
 
       // Discord 自然做法：文字＋貼圖／圖片同一條訊息（附件顯示在文字下面），唔使學 Signal 分開發。
       if (reply) {
-        const outParts = chunks(reply);
+        const burst = cfg.burst === false ? null : planBurst(reply, {
+          maxParts: cfg.burstMaxParts ?? 3,
+          minChars: cfg.burstMinChars ?? 80,
+          maxPartChars: cfg.burstMaxPartChars ?? 600,
+        });
+        const outParts = burst || chunks(reply);
         await msg.reply({
           content: outParts[0],
           ...(files.length ? { files } : {}),
           allowedMentions: { parse: [], repliedUser: false },
         });
-        for (let i = 1; i < outParts.length; i++) await msg.channel.send({ content: outParts[i], allowedMentions: { parse: [] } });
+        for (let i = 1; i < outParts.length; i++) {
+          if (burst) {
+            try { await msg.channel.sendTyping(); } catch {}
+            await new Promise((r) => setTimeout(r, burstDelayMs(outParts[i], {
+              perCharMs: cfg.burstDelayPerCharMs ?? 20, minMs: cfg.burstMinDelayMs ?? 500, maxMs: cfg.burstMaxDelayMs ?? 4000,
+            })));
+          }
+          await msg.channel.send({ content: outParts[i], allowedMentions: { parse: [] } });
+        }
       } else if (files.length) {
         await msg.channel.send({ files });
+      }
+
+      // 語音回覆（/voice on）：文字送出後另外合成一條語音附件；失敗只記 log、唔阻文字。
+      if (reply && shouldVoiceReply(voiceMode(chId), { hadVoiceInput: turnVoiceN > 0 })) {
+        try {
+          const mood = state.moodOf(chId, msg.author.id);
+          const vi = await voiceInputFor(reply, mood);
+          const vpath = vi.text ? await synthesizeVoiceScript(vi, mood) : null;
+          if (vpath) {
+            const baseDir = cfg.voiceDirection === false ? null : moodDirection(mood);
+            log('語音回覆:', vi.mode === 'script' ? '講稿' : '直讀', vi.text.length + '字（原文 ' + reply.length + '字）mood=' + mood, '行=' + (vi.lines ? vi.lines.length : 1), baseDir ? '方向=' + baseDir : '');
+            let sentVoice = false;
+            if (cfg.voiceNote !== false) {
+              const note = await toVoiceNote(vpath, os.tmpdir());
+              if (note.ok) {
+                const file = new AttachmentBuilder(note.path, { name: 'voice-message.ogg', duration: note.durationSecs, waveform: note.waveform });
+                try {
+                  await msg.channel.send({ files: [file], flags: MessageFlags.IsVoiceMessage });
+                  sentVoice = true;
+                  log('語音回覆（voice message）:', path.basename(note.path), note.durationSecs + 's');
+                } catch (e) { log('voice note 發送失敗（退 wav 附件）:', e && e.message); }
+                try { fs.unlinkSync(note.path); } catch {}
+              } else log('voice note 轉檔失敗（退 wav 附件）:', note.error);
+            }
+            if (!sentVoice) await msg.channel.send({ files: [{ attachment: vpath, name: 'reply.wav' }] });
+            try { fs.unlinkSync(vpath); } catch {}
+          }
+        } catch (e) { log('語音回覆失敗:', e && e.message ? e.message : String(e)); }
       }
 
       if (sent.followup && cfg.followup !== false && state.consumeFollowupSlot(chId)) {
@@ -560,13 +992,91 @@ async function updatePresence() {
   } catch {}
 }
 
+// ── 重啟恢復（2026-12-29 用戶要求）：每次開機檢查已登記頻道嘅最後訊息有冇回覆；
+// 冇（例如重啟殺咗 turn、或者停機期間漏接）就重播一次。已重試過嘅訊息 id 記入 recovery.json，
+// 每條只重試一次（避免「模型只出 reaction 冇訊息」之類情況造成每次重啟都重試）。
+async function recoverUnanswered() {
+  const retried = load(RECOVERY_PATH, {});
+  const chIds = state.channelIds();
+  let replayed = 0;
+  for (const chId of chIds) {
+    try {
+      const ch = await client.channels.fetch(chId).catch(() => null);
+      if (!ch || !ch.messages || typeof ch.messages.fetch !== 'function') continue;
+      const fetched = await ch.messages.fetch({ limit: 20 });
+      const list = [...fetched.values()].map((m) => ({
+        id: m.id,
+        ref: m,
+        authorId: m.author ? m.author.id : null,
+        isBot: !!(m.author && m.author.bot),
+        content: m.content || '',
+        mentionsBot: !!(m.mentions && m.mentions.users && client.user && m.mentions.users.has(client.user.id)),
+        createdTimestamp: m.createdTimestamp,
+      }));
+      const isDM = ch.type === ChannelType.DM || !ch.guild;
+      const prev = Array.isArray(retried[chId]) ? retried[chId] : (retried[chId] ? [retried[chId]] : []);
+      const unanswered = collectUnanswered(list, {
+        botId: client.user.id,
+        isDM,
+        isAllowed: isAllowedUser,
+        nameTriggers: cfg.nameTriggers || [],
+        now: Date.now(),
+        maxAgeMs: cfg.recoverMaxAgeMs ?? 24 * 60 * 60 * 1000,
+        retriedIds: new Set(prev),
+      });
+      if (!unanswered.length) continue;
+      retried[chId] = [...new Set([...prev, ...unanswered.map((u) => u.id)])].slice(-50);
+      save(RECOVERY_PATH, retried);
+      log('重啟恢復：頻道 ' + chId + ' 有 ' + unanswered.length + ' 條未回覆訊息（最新 ' + unanswered[unanswered.length - 1].id + '），重試一次');
+      for (const u of unanswered) enqueueBurst(chId, u.ref);
+      replayed++;
+    } catch (e) {
+      log('重啟恢復出錯（' + chId + '）：', e && e.message ? e.message : String(e));
+    }
+  }
+  log('重啟恢復：掃 ' + chIds.length + ' 個頻道，重播 ' + replayed + ' 個');
+}
+
+// 提醒排程（2026-12-30）：每 reminderCheckMs 掃 reminders.json，到期發 <@user> 提醒。
+async function reminderSweep() {
+  const now = Date.now();
+  let store = load(REMINDERS_PATH, { nextId: 1, items: [] });
+  const { due } = takeDue(store, now);
+  if (!due.length) return;
+  const drop = (it) => { store = removeReminder(store, it.id, it.chId).store; save(REMINDERS_PATH, store); };
+  const { deliver, late } = splitDueForDelivery(due, now, { maxLatenessMs: cfg.reminderMaxLatenessMs ?? 24 * 60 * 60 * 1000 });
+  for (const it of late) {
+    log('提醒過期太久略過:', it.id, formatReminderWhen(it.dueAt), String(it.text).slice(0, 40));
+    drop(it);
+  }
+  for (const it of deliver) {
+    try {
+      const ch = await client.channels.fetch(it.chId);
+      await ch.send({ content: '⏰ <@' + it.userId + '> 提醒：' + it.text, allowedMentions: { users: [String(it.userId)] } });
+      log('提醒已發:', it.id, formatReminderWhen(it.dueAt), String(it.text).slice(0, 40));
+      drop(it);
+    } catch (e) {
+      // 送出失敗保留在 store（下次掃描再試）；連續失敗 maxAttempts 次才放棄。
+      const r = recordFailure(store, it.id, it.chId, { maxAttempts: cfg.reminderMaxAttempts ?? 3 });
+      store = r.store;
+      save(REMINDERS_PATH, store);
+      log('提醒發送失敗（' + (r.giveUp ? '已放棄' : '下次再試') + '）:', it.id, e && e.message ? e.message : String(e));
+    }
+  }
+}
+
 client.once('ready', () => {
   log('Discord 已上線：' + (client.user ? client.user.tag : '?'), 'owner=' + (ownerId || '(未配對)'));
   if (cfg.presence !== false) { updatePresence(); setInterval(updatePresence, 5 * 60 * 1000); }
+  recoverUnanswered().catch((e) => log('重啟恢復出錯:', e && e.message ? e.message : String(e)));
+  reminderSweep().catch((e) => log('提醒掃描出錯:', e && e.message ? e.message : String(e)));
+  setInterval(() => { reminderSweep().catch((e) => log('提醒掃描出錯:', e && e.message ? e.message : String(e))); }, cfg.reminderCheckMs ?? 30000).unref?.();
+  registerSlashCommands().catch((e) => log('註冊 slash 指令失敗:', e && e.message ? e.message : String(e)));
 });
 
 client.on('messageCreate', async (msg) => {
   try {
+    if (shuttingDown) return;
     if (msg.author.bot) return;
     if (msg.author.id === client.user?.id) return;
     const isDM = msg.channel.type === ChannelType.DM || !msg.guild;
@@ -591,6 +1101,43 @@ client.on('messageCreate', async (msg) => {
     log('messageCreate 出錯:', e && e.stack ? e.stack.split('\n')[0] : e);
   }
 });
+
+// ── 延後重啟（2026-12-29 事故）：agent 喺 turn 入面執行 pm2 restart Discord-Bridge 會連自己個
+// opencode run 一齊被殺（橋係父進程）→ 回覆留白、Retry 再撞 → 無限失敗循環。
+// 正路：agent touch 呢個 flag；橋送完回覆、turn 靜止後自行 exit(0)，pm2 autorestart 拉起新碼。
+const RESTART_FLAG = path.join(cfg.workspaceDir, '.scratch/discord-bridge-restart-after-reply');
+setInterval(() => {
+  try {
+    if (!fs.existsSync(RESTART_FLAG)) return;
+    if (state.hasActiveWork()) return;
+    fs.unlinkSync(RESTART_FLAG);
+    log('重啟請求：turn 已靜止，退出等 pm2 拉起新碼');
+    process.exit(0);
+  } catch (e) { log('延後重啟檢查出錯:', e && e.message ? e.message : String(e)); }
+}, 1500);
+
+// ── 優雅關機（2026-12-29 事故：pm2 restart 喺 turn 進行中殺掉 opencode run → 嗰條回覆消失）──
+// SIGINT/SIGTERM → 暫停收新訊息，等 in-flight turn（含 pending 合併）送完先 exit；
+// pm2 ecosystem 的 kill_timeout 要蓋得過最長 turn（設 360000ms；超時本檔先硬退、再等 pm2 SIGKILL）。
+let shuttingDown = false;
+function requestShutdown(sig) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log('收到 ' + sig + '：等進行中嘅 turn 完成再退出');
+  const started = Date.now();
+  (function wait() {
+    if (state.hasActiveWork()) {
+      if (Date.now() - started > 350000) { log('關機等待超時，強制退出'); process.exit(0); }
+      setTimeout(wait, 250);
+      return;
+    }
+    log('關機：無進行中嘅 turn，退出');
+    try { client.destroy(); } catch {}
+    process.exit(0);
+  })();
+}
+process.on('SIGINT', () => requestShutdown('SIGINT'));
+process.on('SIGTERM', () => requestShutdown('SIGTERM'));
 
 if (process.env.DISCORD_BRIDGE_SELFTEST || process.env.DISCORD_BRIDGE_SELFTEST_AUDIO) {
   // 開發自測：唔連 Discord，餵一條假訊息入 handleMessage（測 opencode＋sticker pipeline；唔會真發 Discord）。

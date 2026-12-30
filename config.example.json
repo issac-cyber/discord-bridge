@@ -26,5 +26,15 @@
   "asrTimeoutMs": 90000,
   "translateUrl": "",
   "translateModel": "qwen4-35b-a3b",
-  "translateTimeoutMs": 90000
+  "translateTimeoutMs": 90000,
+  "voiceScriptUrl": "",
+  "voiceScriptModel": "qwen4-35b-a3b",
+  "voiceScriptTimeoutMs": 90000,
+  "ttsUrl": "",
+  "ttsModel": "breeze-tts2",
+  "ttsVoice": "",
+  "ttsTimeoutMs": 120000,
+  "voiceNote": true,
+  "burst": true,
+  "reminderCheckMs": 30000
 }

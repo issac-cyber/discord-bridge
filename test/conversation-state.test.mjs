@@ -136,6 +136,27 @@ test('ten inputs during an active turn stay in one pending batch in order', asyn
   s.endTurn('c');
 });
 
+test('hasActiveWork: true while a turn runs or an input is pending, false when idle', () => {
+  const { s } = makeState();
+  assert.equal(s.hasActiveWork(), false);
+  s.beginTurn('c');
+  assert.equal(s.hasActiveWork(), true);
+  s.endTurn('c');
+  assert.equal(s.hasActiveWork(), false);
+  s.beginTurn('c');
+  s.submitInput('c', 'm', () => {});
+  assert.equal(s.hasActiveWork(), true);
+  s.takePendingInputs('c');
+  assert.equal(s.hasActiveWork(), true); // turn 仍在跑
+  s.endTurn('c');
+  assert.equal(s.hasActiveWork(), false);
+  // 只有 debounce 中嘅 pending（未 launch）都算有活
+  s.submitInput('c', 'm2', () => {});
+  assert.equal(s.hasActiveWork(), true);
+  s.takePendingInputs('c');
+  assert.equal(s.hasActiveWork(), false);
+});
+
 test('waitQuiet returns false when the channel stays quiet', async () => {
   const { s } = makeState();
   assert.equal(await s.waitQuiet('c', 60), false);
