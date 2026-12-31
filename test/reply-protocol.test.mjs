@@ -112,6 +112,20 @@ test('pickFinalReply: single body message is never replaced by undefined (review
   assert.equal(parseReply(pickFinalReply(['手滑了，修正：剛好', sticker])).text, '手滑了，修正：剛好');
 });
 
+test('pickFinalReply: post-compaction meta line + internal compaction texts (2026-12-31 incident)', () => {
+  const answer = '門面一次讀齊：磯丸水產是連鎖海鮮 izakaya，不算 IQ tax。';
+  const summary = '## Objective\n- Discord 一對一大肥魚（鯨魚娘）陪聊：用戶 2026-12-31 在日本。\n\n## Important Details\n- …';
+  const cont = 'Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed.';
+  const meta = '補一張收尾貼圖，答案已在上一則給齊。\n[sticker: wg_058_eat-fish.gif]\n[mood: 平靜]';
+  const out = pickFinalReply([answer, summary, cont, meta]);
+  assert.equal(out, answer);
+  // internal texts (compaction summary, continuation prompt) never become the reply or prev
+  assert.equal(pickFinalReply([summary, cont]), '');
+  assert.equal(isDirectiveOnly(summary), false);
+  // a single meta note (no prev) is returned as-is, never undefined
+  assert.equal(pickFinalReply([meta]), meta);
+});
+
 test('directive syntax matches parseReply: full-width colon sticker, [moods] tail, isDirectiveOnly', () => {
   const body = '正文內容。';
   // 全形冒號的貼圖標籤：分類與 parseReply 同一套語法，不會殘留文字
