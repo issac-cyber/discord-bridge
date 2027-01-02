@@ -16,8 +16,8 @@ import { createConversationCore, hkNow, failureMessage } from './lib/conversatio
 import { shouldIdleCompact } from './lib/idle-compact.mjs';
 import { formatReplyQuote } from './lib/reply-quote.mjs';
 import { isAudioAttachment, transcribeAudio, formatVoicePart } from './lib/asr.mjs';
-import { isTextAttachment, readTextFile, formatTextPart } from './lib/textfile.mjs';
-import { isPdfAttachment, extractPdfText, pdfPageCount, planPages, renderPdfPages, formatPdfPart } from './lib/pdf.mjs';
+import { isTextAttachment, readTextFile, formatTextPart, TEXT_MAX_BYTES } from './lib/textfile.mjs';
+import { isPdfAttachment, extractPdfText, pdfPageCount, planPages, renderPdfPages, formatPdfPart, PDF_MAX_BYTES } from './lib/pdf.mjs';
 import { translateToChinese } from './lib/translate.mjs';
 import { toVoiceScript, spokenFallback, moodDirection, effectiveDirections } from './lib/voice-script.mjs';
 import { voiceModeOf, withVoiceMode, parseVoiceArg, shouldVoiceReply, describeVoiceMode } from './lib/voice-mode.mjs';
@@ -224,6 +224,7 @@ async function downloadTextParts(msg) {
   const out = [];
   for (const att of msg.attachments.values()) {
     if (!isTextAttachment(att)) continue;
+    if ((att.size || 0) > TEXT_MAX_BYTES) { out.push(formatTextPart({ filename: att.name || '', error: `file too large (${((att.size || 0) / 1048576).toFixed(1)} MB)` })); continue; }
     try {
       const res = await fetch(att.url);
       if (!res.ok) { out.push(formatTextPart({ filename: att.name || '', error: `下載失敗 HTTP ${res.status}` })); continue; }
@@ -250,6 +251,7 @@ async function downloadPdfParts(msg) {
   const imgs = [];
   for (const att of msg.attachments.values()) {
     if (!isPdfAttachment(att)) continue;
+    if ((att.size || 0) > PDF_MAX_BYTES) { parts.push(formatPdfPart({ filename: att.name || '', error: `file too large (${((att.size || 0) / 1048576).toFixed(1)} MB)` })); continue; }
     try {
       const res = await fetch(att.url);
       if (!res.ok) { parts.push(formatPdfPart({ filename: att.name || '', error: `download failed HTTP ${res.status}` })); continue; }
@@ -275,6 +277,19 @@ async function downloadPdfParts(msg) {
     }
   }
   return { parts, imgs };
+}
+
+// Unsupported attachments (zip/docx/xlsx…) get announced too — silent drop is the same class of bug we fixed for text.
+function unsupportedParts(msg) {
+  const names = [];
+  for (const att of msg.attachments.values()) {
+    const ct = String(att.contentType || '').toLowerCase();
+    if (ct.startsWith('image/')) continue;
+    if (isAudioAttachment(att) || isTextAttachment(att) || isPdfAttachment(att)) continue;
+    names.push(att.name || 'unnamed');
+  }
+  if (!names.length) return [];
+  return [`〔The user also sent ${names.length} attachment(s) this bridge cannot open (${names.slice(0, 5).join(', ')}). Tell the user naturally that these files cannot be opened, and suggest pasting text or screenshots instead.〕`];
 }
 
 async function sheetIfAnimated(relOrAbs) {
@@ -931,6 +946,7 @@ async function handleMessage(chId) {
         const v = await downloadAudioParts(m); voiceN += v.length; turnVoiceN += v.length; parts.push(...v);
         parts.push(...await downloadTextParts(m));
         const pdf = await downloadPdfParts(m); parts.push(...pdf.parts); imgs.push(...pdf.imgs);
+        parts.push(...unsupportedParts(m));
         imgs.push(...await downloadAttachments(m));
       }
       if (!parts.length && !imgs.length) continue;
