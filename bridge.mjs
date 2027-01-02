@@ -16,6 +16,7 @@ import { createConversationCore, hkNow, failureMessage } from './lib/conversatio
 import { shouldIdleCompact } from './lib/idle-compact.mjs';
 import { formatReplyQuote } from './lib/reply-quote.mjs';
 import { isAudioAttachment, transcribeAudio, formatVoicePart } from './lib/asr.mjs';
+import { isTextAttachment, readTextFile, formatTextPart } from './lib/textfile.mjs';
 import { translateToChinese } from './lib/translate.mjs';
 import { toVoiceScript, spokenFallback, moodDirection, effectiveDirections } from './lib/voice-script.mjs';
 import { voiceModeOf, withVoiceMode, parseVoiceArg, shouldVoiceReply, describeVoiceMode } from './lib/voice-mode.mjs';
@@ -211,6 +212,30 @@ async function downloadAudioParts(msg) {
     } catch (e) {
       log('語音處理失敗:', att.id, e && e.message);
       out.push(formatVoicePart({ ...meta, error: (e && e.message) || String(e) }));
+    }
+  }
+  return out;
+}
+
+// 文字檔附件（text/* 或 .txt/.md/… 常見純文字）：下載、讀回、整段進 prompt part。
+// 沒有這條時 text/plain 附件會兩頭不靠（downloadAttachments 只收 image/*、downloadAudioParts 只收音訊）被靜默丢弃。
+async function downloadTextParts(msg) {
+  const out = [];
+  for (const att of msg.attachments.values()) {
+    if (!isTextAttachment(att)) continue;
+    try {
+      const res = await fetch(att.url);
+      if (!res.ok) { out.push(formatTextPart({ filename: att.name || '', error: `下載失敗 HTTP ${res.status}` })); continue; }
+      const buf = Buffer.from(await res.arrayBuffer());
+      const ext = path.extname(att.name || '') || '.txt';
+      const dst = path.join(cfg.inboxDir, `discord-text-${att.id}${ext}`);
+      fs.mkdirSync(cfg.inboxDir, { recursive: true });
+      fs.writeFileSync(dst, buf);
+      const r = readTextFile(dst);
+      out.push(formatTextPart({ filename: att.name || path.basename(dst), text: r.ok ? r.text : '', truncated: r.truncated, error: r.ok ? null : r.error }));
+    } catch (e) {
+      log('文字檔處理失敗:', att.id, e && e.message);
+      out.push(formatTextPart({ filename: att.name || '', error: (e && e.message) || String(e) }));
     }
   }
   return out;
@@ -868,6 +893,7 @@ async function handleMessage(chId) {
         const full = quote && text ? quote + '\n' + text : (quote || text);
         if (full) parts.push(full);
         const v = await downloadAudioParts(m); voiceN += v.length; turnVoiceN += v.length; parts.push(...v);
+        parts.push(...await downloadTextParts(m));
         imgs.push(...await downloadAttachments(m));
       }
       if (!parts.length && !imgs.length) continue;
@@ -1139,9 +1165,10 @@ function requestShutdown(sig) {
 process.on('SIGINT', () => requestShutdown('SIGINT'));
 process.on('SIGTERM', () => requestShutdown('SIGTERM'));
 
-if (process.env.DISCORD_BRIDGE_SELFTEST || process.env.DISCORD_BRIDGE_SELFTEST_AUDIO) {
+if (process.env.DISCORD_BRIDGE_SELFTEST || process.env.DISCORD_BRIDGE_SELFTEST_AUDIO || process.env.DISCORD_BRIDGE_SELFTEST_TEXT) {
   // 開發自測：唔連 Discord，餵一條假訊息入 handleMessage（測 opencode＋sticker pipeline；唔會真發 Discord）。
   // DISCORD_BRIDGE_SELFTEST_AUDIO=/path/to.ogg 可餵一條假語音附件（data: URL），測 ASR 轉錄全鏈。
+  // DISCORD_BRIDGE_SELFTEST_TEXT=/path/to.txt 同理測文字檔附件進 prompt 全鏈。
   (async () => {
     const text = process.env.DISCORD_BRIDGE_SELFTEST || '';
     const attachments = new Map();
@@ -1152,6 +1179,14 @@ if (process.env.DISCORD_BRIDGE_SELFTEST || process.env.DISCORD_BRIDGE_SELFTEST_A
         id: 'selftest-audio', name: path.basename(audioPath), contentType: 'audio/ogg', size: buf.length,
         duration: Number(process.env.DISCORD_BRIDGE_SELFTEST_AUDIO_SECS) || null,
         url: 'data:audio/ogg;base64,' + buf.toString('base64'),
+      });
+    }
+    const textPath = process.env.DISCORD_BRIDGE_SELFTEST_TEXT;
+    if (textPath) {
+      const buf = fs.readFileSync(textPath);
+      attachments.set('selftest-text', {
+        id: 'selftest-text', name: path.basename(textPath), contentType: 'text/plain; charset=utf-8', size: buf.length,
+        url: 'data:text/plain;base64,' + buf.toString('base64'),
       });
     }
     const fakeChannel = {
