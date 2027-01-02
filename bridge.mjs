@@ -17,6 +17,7 @@ import { shouldIdleCompact } from './lib/idle-compact.mjs';
 import { formatReplyQuote } from './lib/reply-quote.mjs';
 import { isAudioAttachment, transcribeAudio, formatVoicePart } from './lib/asr.mjs';
 import { isTextAttachment, readTextFile, formatTextPart } from './lib/textfile.mjs';
+import { isPdfAttachment, extractPdfText, pdfPageCount, planPages, renderPdfPages, formatPdfPart } from './lib/pdf.mjs';
 import { translateToChinese } from './lib/translate.mjs';
 import { toVoiceScript, spokenFallback, moodDirection, effectiveDirections } from './lib/voice-script.mjs';
 import { voiceModeOf, withVoiceMode, parseVoiceArg, shouldVoiceReply, describeVoiceMode } from './lib/voice-mode.mjs';
@@ -239,6 +240,41 @@ async function downloadTextParts(msg) {
     }
   }
   return out;
+}
+
+// PDF attachments: authority-split dual channel. Text layer (pdftotext) is authoritative
+// for exact characters; rendered pages (pdftoppm) for layout/scans. Vision is UNCONDITIONAL:
+// a missing text layer routes to more rendered pages, it never means "give up".
+async function downloadPdfParts(msg) {
+  const parts = [];
+  const imgs = [];
+  for (const att of msg.attachments.values()) {
+    if (!isPdfAttachment(att)) continue;
+    try {
+      const res = await fetch(att.url);
+      if (!res.ok) { parts.push(formatPdfPart({ filename: att.name || '', error: `download failed HTTP ${res.status}` })); continue; }
+      const buf = Buffer.from(await res.arrayBuffer());
+      const dst = path.join(cfg.inboxDir, `discord-pdf-${att.id}.pdf`);
+      fs.mkdirSync(cfg.inboxDir, { recursive: true });
+      fs.writeFileSync(dst, buf);
+      const ex = extractPdfText(dst);
+      const hasTextLayer = ex.ok && ex.text.trim().length > 0;
+      const pageCount = pdfPageCount(dst);
+      const pages = planPages({ hasTextLayer, pageCount });
+      const rendered = pages > 0
+        ? renderPdfPages(dst, path.join(cfg.inboxDir, `discord-pdf-${att.id}-p`), { maxPages: pages })
+        : [];
+      parts.push(formatPdfPart({
+        filename: att.name || path.basename(dst), pageCount, pagesRendered: rendered.length,
+        text: ex.ok ? ex.text : '', truncated: ex.truncated, error: ex.ok ? null : ex.error,
+      }));
+      rendered.forEach((p, i) => imgs.push({ p: path.relative(cfg.workspaceDir, p), note: `PDF page ${i + 1} of ${pageCount}` }));
+    } catch (e) {
+      log('PDF failed:', att.id, e && e.message);
+      parts.push(formatPdfPart({ filename: att.name || '', error: (e && e.message) || String(e) }));
+    }
+  }
+  return { parts, imgs };
 }
 
 async function sheetIfAnimated(relOrAbs) {
@@ -894,6 +930,7 @@ async function handleMessage(chId) {
         if (full) parts.push(full);
         const v = await downloadAudioParts(m); voiceN += v.length; turnVoiceN += v.length; parts.push(...v);
         parts.push(...await downloadTextParts(m));
+        const pdf = await downloadPdfParts(m); parts.push(...pdf.parts); imgs.push(...pdf.imgs);
         imgs.push(...await downloadAttachments(m));
       }
       if (!parts.length && !imgs.length) continue;
@@ -1165,7 +1202,7 @@ function requestShutdown(sig) {
 process.on('SIGINT', () => requestShutdown('SIGINT'));
 process.on('SIGTERM', () => requestShutdown('SIGTERM'));
 
-if (process.env.DISCORD_BRIDGE_SELFTEST || process.env.DISCORD_BRIDGE_SELFTEST_AUDIO || process.env.DISCORD_BRIDGE_SELFTEST_TEXT) {
+if (process.env.DISCORD_BRIDGE_SELFTEST || process.env.DISCORD_BRIDGE_SELFTEST_AUDIO || process.env.DISCORD_BRIDGE_SELFTEST_TEXT || process.env.DISCORD_BRIDGE_SELFTEST_PDF) {
   // 開發自測：唔連 Discord，餵一條假訊息入 handleMessage（測 opencode＋sticker pipeline；唔會真發 Discord）。
   // DISCORD_BRIDGE_SELFTEST_AUDIO=/path/to.ogg 可餵一條假語音附件（data: URL），測 ASR 轉錄全鏈。
   // DISCORD_BRIDGE_SELFTEST_TEXT=/path/to.txt 同理測文字檔附件進 prompt 全鏈。
@@ -1187,6 +1224,14 @@ if (process.env.DISCORD_BRIDGE_SELFTEST || process.env.DISCORD_BRIDGE_SELFTEST_A
       attachments.set('selftest-text', {
         id: 'selftest-text', name: path.basename(textPath), contentType: 'text/plain; charset=utf-8', size: buf.length,
         url: 'data:text/plain;base64,' + buf.toString('base64'),
+      });
+    }
+    const pdfPath = process.env.DISCORD_BRIDGE_SELFTEST_PDF;
+    if (pdfPath) {
+      const buf = fs.readFileSync(pdfPath);
+      attachments.set('selftest-pdf', {
+        id: 'selftest-pdf', name: path.basename(pdfPath), contentType: 'application/pdf', size: buf.length,
+        url: 'data:application/pdf;base64,' + buf.toString('base64'),
       });
     }
     const fakeChannel = {
