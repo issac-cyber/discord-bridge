@@ -34,6 +34,23 @@ const cfg = JSON.parse(fs.readFileSync(process.env.DISCORD_BRIDGE_CONFIG || path
 const TOKEN = process.env.DISCORD_BOT_TOKEN || fs.readFileSync(path.join(CFG_DIR, 'token'), 'utf8').trim();
 const STATE_DIR = path.join(os.homedir(), '.local/state/discord-bridge');
 fs.mkdirSync(STATE_DIR, { recursive: true });
+
+// inbox GC: prune discord-* attachment files older than TTL; user-placed files untouched.
+function gcInbox() {
+  const ttlDays = cfg.inboxTtlDays ?? 7;
+  let n = 0;
+  try {
+    for (const f of fs.readdirSync(cfg.inboxDir)) {
+      if (!f.startsWith('discord-')) continue;
+      const p = path.join(cfg.inboxDir, f);
+      try {
+        if (Date.now() - fs.statSync(p).mtimeMs > ttlDays * 86400000) { fs.unlinkSync(p); n++; }
+      } catch {}
+    }
+  } catch {}
+  if (n) log(`inbox GC: cleaned ${n} old files (>${ttlDays}d)`);
+}
+gcInbox();
 const SESSIONS_PATH = path.join(STATE_DIR, 'sessions.json');
 const MOODS_PATH = path.join(STATE_DIR, 'moods.json');
 const LAST_PATH = path.join(STATE_DIR, 'last-interaction.json');
